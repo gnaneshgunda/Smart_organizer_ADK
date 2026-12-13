@@ -138,7 +138,7 @@ def inspect_image(filename: str) -> str:
     return response.text
 
 
-def _load_all_folder_descriptions(max_depth: int = 3) -> dict[str, str]:
+def _load_all_folder_descriptions(max_depth: int = 4) -> dict[str, str]:
     """Walk META_SEARCH_ROOTS and return {absolute_folder_path: folder_description}."""
     mapping: dict[str, str] = {}
 
@@ -262,11 +262,12 @@ def route_file_to_best_folder(filename: str) -> str:
             f"File: '{filename}'\n"
             f"Content preview: {file_description}\n\n"
             f"Available folders:\n{listing}\n\n"
-            "Choose the single best destination folder path from the list above. "
-            "If the file belongs inside a subject sub-folder that does not yet exist "
-            "(e.g. a COA slides PDF should go into semester-5/COA), reply with the "
-            "full absolute path including the new sub-folder name. "
-            "Reply with ONLY the absolute path, nothing else."
+            "Rules:\n"
+            "1. ALWAYS prefer the most specific matching folder over a generic one. "
+            "A folder named after a specific course (e.g. COA, Algorithms-II, Compilers) "
+            "beats a generic folder like Study_helper or Documents.\n"
+            "2. Match on subject keywords in the content preview against folder descriptions.\n"
+            "3. Reply with ONLY the absolute path of the best folder, nothing else."
         ),
     )
 
