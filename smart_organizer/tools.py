@@ -1,21 +1,81 @@
 """tools.py — ADK tool functions exposed to the root_agent."""
 
+import json
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 from google import genai
 from google.adk.tools import BaseTool
 from google.adk.tools.tool_context import ToolContext
 
-from .config import DEST_ROOT, GEN_MODEL, IMAGE_SUFFIXES, META_SEARCH_ROOTS, SOURCE
+from .config import (
+    DEST_ROOT, GEN_MODEL, IMAGE_SUFFIXES, META_SEARCH_ROOTS,
+    MOVE_LOG_FILE, SOURCE,
+)
 from .embeddings import build_folder_index, retrieve_top_k
 from .inspector import inspect_file
 from .metadata import (
+    infer_folder_description,
     load_all_folder_descriptions,
     refresh_folder_meta,
     scan_folder_descriptions,
     write_folder_meta_tree,
 )
+
+
+# ── move log ──────────────────────────────────────────────────────────────────
+
+def _log_move(filename: str, dest: Path, content_preview: str) -> None:
+    """Append one entry to ~/.smart_organizer_moves.json."""
+    entry = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "filename":  filename,
+        "dest":      str(dest),
+        "preview":   content_preview[:120],
+    }
+    records: list[dict] = []
+    if MOVE_LOG_FILE.is_file():
+        try:
+            records = json.loads(MOVE_LOG_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            pass
+    records.append(entry)
+    MOVE_LOG_FILE.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def find_file(filename: str) -> str:
+    """Search the move log for a filename and return where it was sent.
+
+    Useful when a file was routed to an unexpected folder — look it up here
+    instead of hunting through the filesystem.
+
+    Args:
+        filename: Full or partial filename to search for (case-insensitive).
+
+    Returns:
+        All matching log entries as a formatted string, newest first.
+    """
+    if not MOVE_LOG_FILE.is_file():
+        return "Move log is empty — no files have been routed yet."
+    try:
+        records = json.loads(MOVE_LOG_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return "Move log is unreadable."
+
+    needle = filename.lower()
+    matches = [r for r in records if needle in r["filename"].lower()]
+    if not matches:
+        return f"No move record found for '{filename}'."
+
+    lines = []
+    for r in reversed(matches):
+        lines.append(
+            f"{r['timestamp']}  {r['filename']}\n"
+            f"  → {r['dest']}\n"
+            f"  preview: {r['preview']}"
+        )
+    return "\n\n".join(lines)
 
 
 # ── inspection tools ──────────────────────────────────────────────────────────
@@ -61,8 +121,10 @@ def route_file_to_best_folder(filename: str) -> str:
       1. Extract a content description (PDF/pptx/docx/image/text).
       2. Embed the description and retrieve the top-5 candidate folders
          from the vector index (falls back to full scan if index is missing).
-      3. Ask Gemini to pick the single best folder from those 5 candidates.
-      4. Move the file and refresh folder metadata.
+      3. Ask Gemini to pick the best folder OR suggest a new folder name if
+         none of the candidates are a good match.
+      4. If a new folder is suggested: create it, write metadata, re-embed.
+      5. Move the file, refresh folder metadata, append to move log.
 
     Args:
         filename: Bare file name sitting in ~/Downloads.
@@ -86,7 +148,7 @@ def route_file_to_best_folder(filename: str) -> str:
 
     listing = "\n".join(f"  {path}: {desc}" for path, desc in candidates)
 
-    # Step 3 — Gemini picks from the short candidate list
+    # Step 3 — Gemini picks an existing folder OR proposes a new one
     client = genai.Client()
     response = client.models.generate_content(
         model=GEN_MODEL,
@@ -95,14 +157,44 @@ def route_file_to_best_folder(filename: str) -> str:
             f"Content: {file_description}\n\n"
             f"Top candidate folders (pre-ranked by semantic similarity):\n{listing}\n\n"
             "Rules:\n"
-            "1. Pick the folder whose description best matches the file content.\n"
-            "2. Prefer the most specific folder — a named course folder (COA, Compilers, GTA) "
-            "beats a generic one (Study_helper, Documents, Desktop).\n"
-            "3. Reply with ONLY the absolute path of the chosen folder, nothing else."
+            "1. If one of the candidates is a strong match, reply with just its absolute path.\n"
+            "2. Prefer the most specific folder — a named course/project folder beats a generic one.\n"
+            "3. If NONE of the candidates are a good match (similarity feels weak), reply with:\n"
+            "   NEW:<parent_absolute_path>/<suggested_folder_name>\n"
+            "   where parent_absolute_path is the most logical parent from the candidates list.\n"
+            "4. Reply with ONLY the path or NEW:path — nothing else."
         ),
     )
 
-    dest_dir = Path(response.text.strip().strip('"').strip("'"))
+    raw_dest = response.text.strip().strip('"').strip("'")
+
+    # Step 4 — handle new folder creation
+    if raw_dest.startswith("NEW:"):
+        new_path = Path(raw_dest[4:].strip())
+        # Safety check
+        if not any(str(new_path.resolve()).startswith(str(r.resolve())) for r in META_SEARCH_ROOTS):
+            return f"Blocked: suggested new folder '{new_path}' is outside allowed roots."
+        new_path.mkdir(parents=True, exist_ok=True)
+        # Write metadata with sibling context
+        try:
+            sibling_names = [
+                e.name for e in new_path.parent.iterdir()
+                if e.is_dir() and not e.name.startswith(".") and e != new_path
+            ]
+        except OSError:
+            sibling_names = []
+        desc = infer_folder_description(new_path.name, [filename], sibling_names)
+        from .config import FOLDER_META_FILE
+        (new_path / FOLDER_META_FILE).write_text(
+            json.dumps({"folder_description": desc, "files": {}}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        build_folder_index()   # re-embed so the new folder is known next time
+        dest_dir = new_path
+        new_folder_note = f" [new folder created: {new_path.name}]"
+    else:
+        dest_dir = Path(raw_dest)
+        new_folder_note = ""
 
     if not any(str(dest_dir.resolve()).startswith(str(r.resolve())) for r in META_SEARCH_ROOTS):
         return f"Blocked: suggested destination '{dest_dir}' is outside allowed roots."
@@ -114,7 +206,8 @@ def route_file_to_best_folder(filename: str) -> str:
 
     shutil.move(str(src), str(dest))
     refresh_folder_meta(str(dest_dir))
-    return f"Moved '{filename}' → {dest}  [content: {file_description[:80]}...]"
+    _log_move(filename, dest, file_description)
+    return f"Moved '{filename}' → {dest}{new_folder_note}  [content: {file_description[:80]}...]"
 
 
 # ── fallback move tool ────────────────────────────────────────────────────────
@@ -148,6 +241,7 @@ def move_and_rename_file(filename: str, category_folder: str, clean_name: str) -
         return f"Skipped — target already exists: {dest.relative_to(DEST_ROOT.parent)}"
 
     shutil.move(str(src), str(dest))
+    _log_move(filename, dest, f"manual move to {category_folder}")
     return f"Moved '{filename}' → {category_folder}/{clean_name} | {refresh_folder_meta(str(dest_dir))}"
 
 
@@ -169,12 +263,13 @@ def validate_move(tool: BaseTool, args: dict, tool_context: ToolContext) -> dict
     return None
 
 
-# ── re-export metadata tools so agent.py only imports from tools ──────────────
+# ── re-exports ────────────────────────────────────────────────────────────────
 __all__ = [
     "peek_text_file",
     "inspect_image",
     "route_file_to_best_folder",
     "move_and_rename_file",
+    "find_file",
     "validate_move",
     "refresh_folder_meta",
     "scan_folder_descriptions",

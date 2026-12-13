@@ -3,6 +3,7 @@
 from .config import META_SEARCH_ROOTS, SOURCE
 from .tools import (
     build_folder_index,
+    find_file,
     inspect_image,
     move_and_rename_file,
     peek_text_file,
@@ -24,11 +25,13 @@ root_agent = Agent(
         f"Watch folder  : {SOURCE}\n"
         f"Search roots  : {[str(r) for r in META_SEARCH_ROOTS]}\n\n"
         "When a new file arrives in Downloads:\n"
-        "1. Call route_file_to_best_folder(filename) ONCE — it inspects content "
-        "and moves the file automatically using embedding-based retrieval.\n"
+        "1. Call route_file_to_best_folder(filename) ONCE — it inspects content, "
+        "picks the best existing folder OR creates a new one if nothing fits, "
+        "moves the file, and logs the move automatically.\n"
         "2. Do NOT call any other tool before or after — do not retry on success.\n"
         "3. Only if route_file_to_best_folder returns a Blocked/error message, "
         "fall back to move_and_rename_file().\n\n"
+        "When asked where a file was sent, call find_file(filename).\n"
         "When asked to rebuild the folder index, call build_folder_index().\n"
         "When asked to write/refresh folder metadata, call write_folder_meta_tree().\n"
         "Always preserve file extensions. Never invent filenames."
@@ -38,6 +41,7 @@ root_agent = Agent(
         inspect_image,
         route_file_to_best_folder,
         move_and_rename_file,
+        find_file,
         refresh_folder_meta,
         scan_folder_descriptions,
         write_folder_meta_tree,

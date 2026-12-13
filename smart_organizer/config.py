@@ -9,6 +9,7 @@ DEST_ROOT     = BASE_ROOT / "Desktop"
 
 FOLDER_META_FILE  = ".folder_meta.json"
 FOLDER_INDEX_FILE = BASE_ROOT / ".smart_organizer_index.json"
+MOVE_LOG_FILE     = BASE_ROOT / ".smart_organizer_moves.json"
 
 META_SEARCH_ROOTS = [
     BASE_ROOT / "Desktop",
