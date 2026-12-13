@@ -5,8 +5,11 @@ Usage:
 """
 
 import asyncio
+import os
 import time
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from watchdog.events import FileCreatedEvent, FileMovedEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -14,6 +17,9 @@ from watchdog.observers import Observer
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+
+# Load GOOGLE_API_KEY from smart_organizer/.env before the ADK client initialises
+load_dotenv(Path(__file__).parent / "smart_organizer" / ".env")
 
 from smart_organizer.agent import root_agent
 
