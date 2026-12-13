@@ -1,10 +1,13 @@
-"""watch_downloads.py — watches ~/Downloads/Test_Sandbox and auto-organises new files.
+"""watch_downloads.py — watches ~/Downloads and auto-organises new files.
 
 Usage:
     python3 watch_downloads.py
+
+Log file: ~/Downloads/smart_organizer.log
 """
 
 import asyncio
+import logging
 import os
 import time
 from pathlib import Path
@@ -31,6 +34,20 @@ from smart_organizer.agent import root_agent
 # ── constants ────────────────────────────────────────────────────────────────
 WATCH_DIR     = Path.home() / "Downloads"
 SKIP_SUFFIXES = {".crdownload", ".tmp", ".part", ".download"}
+LOG_FILE      = WATCH_DIR / "smart_organizer.log"
+
+# ── logging setup ─────────────────────────────────────────────────────────────
+_fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+
+_file_handler   = logging.FileHandler(LOG_FILE, encoding="utf-8")
+_stream_handler = logging.StreamHandler()
+_file_handler.setFormatter(_fmt)
+_stream_handler.setFormatter(_fmt)
+
+log = logging.getLogger("smart_organizer")
+log.setLevel(logging.DEBUG)
+log.addHandler(_file_handler)
+log.addHandler(_stream_handler)
 
 APP_NAME = "smart_organizer"
 USER_ID  = "watcher"
@@ -58,26 +75,25 @@ async def _run_agent(filename: str) -> None:
     ):
         for fc in event.get_function_calls():
             args_str = ", ".join(f"{k}={v!r}" for k, v in fc.args.items())
-            print(f"  [tool call]  {fc.name}({args_str})")
+            log.debug("  [tool call]  %s(%s)", fc.name, args_str)
         for fr in event.get_function_responses():
             response_text = str(fr.response).strip()
             if len(response_text) > 200:
                 response_text = response_text[:200] + " …"
-            print(f"  [tool result] {fr.name} → {response_text}")
+            log.debug("  [tool result] %s → %s", fr.name, response_text)
         if event.is_final_response() and event.content and event.content.parts:
             final_text = "".join(
                 p.text for p in event.content.parts if hasattr(p, "text") and p.text
             )
             if final_text:
-                print(f"\n[agent] {final_text.strip()}")
+                log.info("[agent] %s", final_text.strip())
 
 
 async def organise_file(filename: str) -> None:
     """Route a file through the agent with exponential-backoff retry on 503."""
-    print(f"\n{'─' * 60}")
-    print(f"[watcher] New file detected: {filename}")
-    print(f"[watcher] Sending to agent …")
-    print(f"{'─' * 60}")
+    log.info("─" * 60)
+    log.info("[watcher] New file detected: %s", filename)
+    log.info("[watcher] Sending to agent …")
 
     delays = [5, 15, 30]
     for attempt, delay in enumerate(delays, start=1):
@@ -86,13 +102,13 @@ async def organise_file(filename: str) -> None:
             return
         except _GenaiServerError as exc:
             if "503" in str(exc) and attempt < len(delays):
-                print(f"[watcher] 503 from API — retrying in {delay}s (attempt {attempt}/{len(delays)}) …")
+                log.warning("[watcher] 503 from API — retrying in %ds (attempt %d/%d) …", delay, attempt, len(delays))
                 await asyncio.sleep(delay)
             else:
-                print(f"[watcher] API error after {attempt} attempt(s): {exc}")
+                log.error("[watcher] API error after %d attempt(s): %s", attempt, exc)
                 return
         except Exception as exc:
-            print(f"[watcher] Unexpected error: {exc}")
+            log.exception("[watcher] Unexpected error for '%s'", filename)
             return
 
 
@@ -139,15 +155,14 @@ def main() -> None:
     observer.schedule(handler, str(WATCH_DIR), recursive=False)
     observer.start()
 
-    print(f"[watcher] Watching {WATCH_DIR}")
-    print("[watcher] Press Ctrl+C to stop.\n")
+    log.info("[watcher] Watching %s", WATCH_DIR)
+    log.info("[watcher] Logging to %s", LOG_FILE)
+    log.info("[watcher] Press Ctrl+C to stop.")
 
     try:
-        # Keep the event loop running so coroutines dispatched from the
-        # watchdog thread can execute.
         loop.run_forever()
     except KeyboardInterrupt:
-        print("\n[watcher] Stopping …")
+        log.info("[watcher] Stopping …")
     finally:
         observer.stop()
         observer.join()
