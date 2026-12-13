@@ -36,7 +36,7 @@ runner = Runner(
 
 async def organise_file(filename: str) -> None:
     """Create a fresh session and ask the agent to organise one specific file."""
-    session = session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
+    session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
 
     prompt = (
         f"A new file just arrived: '{filename}'. "
