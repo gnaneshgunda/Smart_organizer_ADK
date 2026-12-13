@@ -40,12 +40,13 @@ LOG_FILE      = WATCH_DIR / "smart_organizer.log"
 _fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 
 _file_handler   = logging.FileHandler(LOG_FILE, encoding="utf-8")
-_stream_handler = logging.StreamHandler()
+_stream_handler = logging.StreamHandler(stream=__import__("sys").stdout)
 _file_handler.setFormatter(_fmt)
 _stream_handler.setFormatter(_fmt)
 
-log = logging.getLogger("smart_organizer")
+log = logging.getLogger("watcher")   # distinct name — avoids collision with ADK's own loggers
 log.setLevel(logging.DEBUG)
+log.propagate = False                 # don't let ADK's root logger interfere
 log.addHandler(_file_handler)
 log.addHandler(_stream_handler)
 
