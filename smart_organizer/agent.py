@@ -12,10 +12,14 @@ from google.adk.tools.tool_context import ToolContext
 
 BASE_ROOT     = Path.home()
 DOWNLOADS_DIR = BASE_ROOT / "Downloads"
-SOURCE        = DOWNLOADS_DIR / "Test_Sandbox"
-DEST_ROOT     = SOURCE / "Organized"
+SOURCE        = DOWNLOADS_DIR          # watch the real Downloads folder
+DEST_ROOT     = BASE_ROOT / "Desktop"  # search for best destination under Desktop
 
-FOLDER_META_FILE = ".folder_meta.json"
+FOLDER_META_FILE  = ".folder_meta.json"
+META_SEARCH_ROOTS = [                  # trees scanned when routing a new file
+    BASE_ROOT / "Desktop",
+    BASE_ROOT / "Documents",
+]
 
 _SKIP_SUFFIXES = {".crdownload", ".tmp"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
@@ -132,6 +136,97 @@ def inspect_image(filename: str) -> str:
         ],
     )
     return response.text
+
+
+def _load_all_folder_descriptions(max_depth: int = 3) -> dict[str, str]:
+    """Walk META_SEARCH_ROOTS and return {absolute_folder_path: folder_description}."""
+    mapping: dict[str, str] = {}
+
+    def _walk(path: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(path.iterdir())
+        except PermissionError:
+            return
+        meta = path / FOLDER_META_FILE
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                desc = data.get("folder_description", "").strip()
+                if desc:
+                    mapping[str(path)] = desc
+            except (json.JSONDecodeError, OSError):
+                pass
+        for entry in entries:
+            if entry.is_dir() and not entry.name.startswith("."):
+                _walk(entry, depth + 1)
+
+    for root in META_SEARCH_ROOTS:
+        if root.is_dir():
+            _walk(root, 0)
+    return mapping
+
+
+def route_file_to_best_folder(filename: str, file_description: str) -> str:
+    """Pick the best existing folder for a file and move it there.
+
+    Loads folder_description from every .folder_meta.json found under
+    META_SEARCH_ROOTS, asks Gemini to choose the single best destination
+    folder, creates a subject sub-folder inside it if appropriate, then
+    moves the file from SOURCE into that destination.
+
+    Args:
+        filename:         Bare file name sitting in SOURCE (~/Downloads).
+        file_description: One-sentence description of what the file contains
+                          (produced by peek_text_file or inspect_image).
+
+    Returns:
+        A status string describing where the file was moved, or an error.
+    """
+    src = SOURCE / filename
+    if not src.is_file():
+        return f"Source file not found: {filename}"
+
+    folder_map = _load_all_folder_descriptions()
+    if not folder_map:
+        return "No folder metadata found — run write_folder_meta_tree first."
+
+    # Build a compact listing for the prompt
+    listing = "\n".join(f"  {path}: {desc}" for path, desc in folder_map.items())
+
+    client = genai.Client()
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=(
+            f"File: '{filename}'\n"
+            f"Description: {file_description}\n\n"
+            f"Available folders:\n{listing}\n\n"
+            "Choose the single best destination folder path from the list above. "
+            "If the file belongs inside a subject sub-folder that does not yet exist "
+            "(e.g. a COA slides PDF should go into semester-5/COA), reply with the "
+            "full absolute path including the new sub-folder name. "
+            "Reply with ONLY the absolute path, nothing else."
+        ),
+    )
+
+    dest_dir = Path(response.text.strip().strip('"').strip("'"))
+
+    # Safety: destination must stay inside one of the search roots
+    allowed = any(
+        str(dest_dir).startswith(str(r)) for r in META_SEARCH_ROOTS
+    )
+    if not allowed:
+        return f"Blocked: suggested destination '{dest_dir}' is outside allowed roots."
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / filename
+    if dest.exists():
+        return f"Skipped — already exists: {dest}"
+
+    shutil.move(str(src), str(dest))
+    refresh_folder_meta(str(dest_dir))
+    return f"Moved '{filename}' → {dest}"
 
 
 def _infer_folder_description(folder_name: str, sample_files: list[str]) -> str:
@@ -414,36 +509,24 @@ def _validate_move(
 root_agent = Agent(
     model="gemini-2.5-flash",
     name="smart_organizer",
-    description="Organises files in ~/Downloads/Test_Sandbox into categorised sub-folders.",
+    description="Automatically routes new files from ~/Downloads into the best matching folder on your system.",
     instruction=(
-        "You are a file-organisation assistant.\n"
-        "Source folder : ~/Downloads/Test_Sandbox\n"
-        "Destination   : ~/Downloads/Test_Sandbox/Organized/<category>/\n\n"
-        "Workflow:\n"
-        "1. Call list_files() to see what is present.\n"
-        "2. For image files (.jpg, .jpeg, .png, .webp), call inspect_image() to "
-        "understand the content and obtain a suggested filename before categorising.\n"
-        "3. For any non-image file whose category is ambiguous from the name/extension alone, "
-        "call peek_text_file() to inspect its content before deciding.\n"
-        "4. Choose a clear category folder (e.g. Documents, Images, Videos, Audio, "
-        "Code, Archives, Spreadsheets, Presentations, Data, Misc).\n"
-        "5. Produce a clean, lowercase-hyphenated name that reflects the content; "
-        "always preserve the original file extension.\n"
-        "6. Call move_and_rename_file() to perform the move (it will auto-refresh "
-        ".folder_meta.json in the destination folder) — unless the user asked "
-        "for a **dry-run preview**, in which case describe every planned action "
-        "without calling move_and_rename_file().\n"
-        "7. Call scan_folder_descriptions() to give the user an overview of what "
-        "has been organised so far, or refresh_folder_meta() on any specific folder "
-        "when asked.\n"
-        "8. When the user asks to scan or write metadata for their home directory or "
-        "any path outside Test_Sandbox, use write_folder_meta_tree() with the "
-        f"appropriate root_path (home = '{BASE_ROOT}', downloads = '{DOWNLOADS_DIR}', "
-        f"organised = '{DEST_ROOT}'). "
-        "Always respect the user's max_depth and dry_run preferences.\n\n"
-        "Never invent file names. Never drop or change extensions."
+        "You are a smart file-routing assistant.\n"
+        f"Watch folder : {SOURCE}\n"
+        f"Search roots : {[str(r) for r in META_SEARCH_ROOTS]}\n\n"
+        "When a new file arrives in Downloads:\n"
+        "1. For image files (.jpg, .jpeg, .png, .webp) call inspect_image() to understand the content.\n"
+        "2. For text/code/PDF files call peek_text_file() to read the content.\n"
+        "3. Call route_file_to_best_folder(filename, file_description) with a one-sentence "
+        "description of what the file is. It will scan all known folder descriptions, "
+        "pick the best destination (e.g. semester-5/COA for COA slides), and move the file.\n"
+        "4. If route_file_to_best_folder cannot find a good match, fall back to "
+        "move_and_rename_file() into an appropriate category under ~/Downloads/Organized/.\n\n"
+        "When asked to scan or write metadata for any folder tree, use write_folder_meta_tree().\n"
+        "Always preserve file extensions. Never invent file names."
     ),
-    tools=[list_files, peek_text_file, inspect_image, move_and_rename_file,
-            refresh_folder_meta, scan_folder_descriptions, write_folder_meta_tree],
+    tools=[list_files, peek_text_file, inspect_image,
+           route_file_to_best_folder, move_and_rename_file,
+           refresh_folder_meta, scan_folder_descriptions, write_folder_meta_tree],
     before_tool_callback=_validate_move,
 )

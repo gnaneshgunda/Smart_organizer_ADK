@@ -24,9 +24,8 @@ load_dotenv(Path(__file__).parent / "smart_organizer" / ".env")
 from smart_organizer.agent import root_agent
 
 # ── constants ────────────────────────────────────────────────────────────────
-WATCH_DIR   = Path.home() / "Downloads" / "Test_Sandbox"
-IGNORE_DIRS = {"Organized"}
-SKIP_SUFFIXES = {".crdownload", ".tmp"}
+WATCH_DIR     = Path.home() / "Downloads"
+SKIP_SUFFIXES = {".crdownload", ".tmp", ".part", ".download"}
 
 APP_NAME = "smart_organizer"
 USER_ID  = "watcher"
@@ -45,9 +44,11 @@ async def organise_file(filename: str) -> None:
     session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
 
     prompt = (
-        f"A new file just arrived: '{filename}'. "
-        "Inspect it and organise it into the correct category folder. "
-        "Use peek_text_file or inspect_image if needed to determine the category."
+        f"A new file just arrived in Downloads: '{filename}'. "
+        "Peek at its content to understand what it is, then call "
+        "route_file_to_best_folder to move it to the best matching folder "
+        "on the system (e.g. semester-5/COA for COA slides, Desktop/DSA for "
+        "algorithm notes, etc)."
     )
 
     print(f"\n{'─' * 60}")
