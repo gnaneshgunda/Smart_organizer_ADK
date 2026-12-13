@@ -74,7 +74,7 @@ AI_agents/
 | `embeddings.py` | Calls `gemini-embedding-001` (3072-dim), computes cosine similarity, builds/loads/saves `~/.smart_organizer_index.json` |
 | `inspector.py` | Dispatches to pypdf / python-pptx / python-docx / Gemini vision / raw text read depending on file extension |
 | `metadata.py` | Reads and writes `.folder_meta.json`; calls Gemini to generate keyword-dense descriptions with sibling-folder exclusion clauses |
-| `tools.py` | Wraps everything into ADK tool functions; contains `validate_move` path-traversal guard |
+| `tools.py` | Wraps everything into ADK tool functions; `find_file` for semantic log search; `validate_move` path-traversal guard |
 | `agent.py` | Defines `root_agent` with model, instruction, tool list, and callback — nothing else |
 | `watch_downloads.py` | Watchdog observer → async ADK runner; 503 exponential-backoff retry (5 s / 15 s / 30 s) |
 
@@ -97,6 +97,55 @@ Every folder that the agent knows about has a `.folder_meta.json`:
 The description is **keyword-dense by design** — topic terms extracted from filenames are injected verbatim into the Gemini prompt, and sibling folder names force an explicit "Does NOT contain" clause. This makes the embedding vectors for sibling folders (e.g. COA vs Ubiquitous Computing) point in clearly different directions.
 
 The vector index (`~/.smart_organizer_index.json`) stores `{ "path||description": [vector] }`. The cache key includes the description so any edit forces a re-embed while unchanged folders are reused.
+
+---
+
+## Finding files after they've been moved
+
+Every move is appended to `~/.smart_organizer_moves.json`:
+
+```json
+[
+  {
+    "timestamp": "2025-07-10T14:32:01",
+    "filename": "Module 9.pptx",
+    "dest": "/home/.../semester-5/COA/Module 9.pptx",
+    "preview": "Computer Organization and Architecture | IIT Kharagpur | Module 9 | Input-Output Systems | DMA | Pipelining"
+  }
+]
+```
+
+You can query this log by **filename fragment or content description** — the query is embedded and matched semantically against the stored preview text.
+
+### How to query
+
+**ADK web UI** (recommended):
+```bash
+adk web   # open http://localhost:8000
+```
+Then ask naturally:
+```
+where is my pipelining notes file?
+find the file about DMA and memory
+where did the IIT Kharagpur lecture go?
+```
+
+**ADK CLI**:
+```bash
+adk run smart_organizer
+```
+
+**Python directly**:
+```python
+from smart_organizer.tools import find_file
+print(find_file("pipelining DMA"))
+```
+
+### How `find_file` works
+
+1. **Filename match** — any record whose filename contains the query substring is always returned (no API call).
+2. **Semantic match** — remaining records are ranked by cosine similarity between the embedded query and the embedded content preview stored at move time. Only results with similarity > 0.6 are shown.
+3. Returns up to 5 results, newest first.
 
 ---
 
@@ -201,6 +250,7 @@ All paths and model names live in `smart_organizer/config.py`:
 | `DEST_ROOT` | `~/Desktop` | Root under which destinations are validated |
 | `META_SEARCH_ROOTS` | `[~/Desktop, ~/Documents]` | Trees scanned for `.folder_meta.json` |
 | `FOLDER_INDEX_FILE` | `~/.smart_organizer_index.json` | Vector index cache |
+| `MOVE_LOG_FILE` | `~/.smart_organizer_moves.json` | Per-move log used by `find_file` |
 | `EMBED_MODEL` | `models/gemini-embedding-001` | Embedding model (3072 dims) |
 | `GEN_MODEL` | `gemini-2.5-flash` | Generation model for routing and descriptions |
 
@@ -225,3 +275,4 @@ All paths and model names live in `smart_organizer/config.py`:
 - **503 transient errors**: `watch_downloads.py` retries up to 3 times with 5 s / 15 s / 30 s backoff.
 - **opentelemetry version**: ADK 2.16.1 requires `opentelemetry-api==1.45.2`. Upgrading to 1.46.x breaks `get_logger()`.
 - **Index staleness**: The vector index is a file on disk. If you move or rename folders, re-run `build_folder_index()` to refresh it.
+- **`find_file` API cost**: each non-filename-matched log entry costs one `embed()` call during search. For large logs (100+ entries) this adds latency. Pre-embedding previews at write time would eliminate this if it becomes a problem.

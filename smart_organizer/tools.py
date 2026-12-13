@@ -13,7 +13,7 @@ from .config import (
     DEST_ROOT, GEN_MODEL, IMAGE_SUFFIXES, META_SEARCH_ROOTS,
     MOVE_LOG_FILE, SOURCE,
 )
-from .embeddings import build_folder_index, retrieve_top_k
+from .embeddings import build_folder_index, cosine, embed, retrieve_top_k
 from .inspector import inspect_file
 from .metadata import (
     infer_folder_description,
@@ -44,17 +44,19 @@ def _log_move(filename: str, dest: Path, content_preview: str) -> None:
     MOVE_LOG_FILE.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def find_file(filename: str) -> str:
-    """Search the move log for a filename and return where it was sent.
+def find_file(query: str) -> str:
+    """Find a previously moved file by filename fragment OR content description.
 
-    Useful when a file was routed to an unexpected folder — look it up here
-    instead of hunting through the filesystem.
+    Searches the move log semantically — the query can be a partial filename
+    or any topic/content description (e.g. "pipelining notes", "DMA lecture").
+    Filename matches are always returned; remaining records are ranked by
+    cosine similarity between the query and the stored content preview.
 
     Args:
-        filename: Full or partial filename to search for (case-insensitive).
+        query: Partial filename or free-text description of the file's content.
 
     Returns:
-        All matching log entries as a formatted string, newest first.
+        Top matching log entries as a formatted string, newest first.
     """
     if not MOVE_LOG_FILE.is_file():
         return "Move log is empty — no files have been routed yet."
@@ -62,14 +64,30 @@ def find_file(filename: str) -> str:
         records = json.loads(MOVE_LOG_FILE.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return "Move log is unreadable."
+    if not records:
+        return "Move log is empty — no files have been routed yet."
 
-    needle = filename.lower()
-    matches = [r for r in records if needle in r["filename"].lower()]
+    needle = query.lower()
+    exact, rest = [], []
+    for r in records:
+        (exact if needle in r["filename"].lower() else rest).append(r)
+
+    # Semantic rank the non-exact records against the query
+    if rest:
+        q_vec = embed(query)
+        scored = sorted(
+            ((r, cosine(q_vec, embed(r["preview"]))) for r in rest),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        rest = [r for r, s in scored if s > 0.6]
+
+    matches = exact + rest
     if not matches:
-        return f"No move record found for '{filename}'."
+        return f"No move record found matching '{query}'."
 
     lines = []
-    for r in reversed(matches):
+    for r in reversed(matches[:5]):
         lines.append(
             f"{r['timestamp']}  {r['filename']}\n"
             f"  → {r['dest']}\n"
