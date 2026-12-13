@@ -179,6 +179,85 @@ def refresh_folder_meta(folder_path: str) -> str:
     return f"Updated {FOLDER_META_FILE} in '{folder.name}' — {len(merged)} file(s) tracked."
 
 
+def write_folder_meta_tree(
+    root_path: str,
+    max_depth: int = 2,
+    dry_run: bool = False,
+) -> str:
+    """Walk a directory tree and write .folder_meta.json into every folder found.
+
+    Each .folder_meta.json records the non-hidden files in that folder.  Any
+    existing user-written descriptions are preserved (same merge logic as
+    refresh_folder_meta).  Hidden directories (name starts with '.') and
+    directories that raise PermissionError are silently skipped.
+
+    Use root_path=str(BASE_ROOT) to target the user's home directory.
+    Use root_path=str(DEST_ROOT) to target only the Organized sub-folders.
+
+    Args:
+        root_path:  Absolute path of the directory tree to process.
+        max_depth:  How many levels deep to descend (default 2).
+        dry_run:    If True, report what *would* be written without touching
+                    any files on disk.
+
+    Returns:
+        A summary string listing every folder processed (or that would be
+        processed in dry-run mode), plus a count of files tracked per folder.
+    """
+    root = Path(root_path)
+    if not root.is_dir():
+        return f"Folder not found: {root_path}"
+
+    lines: list[str] = []
+
+    def _walk(path: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(path.iterdir())
+        except PermissionError:
+            return
+
+        # Collect non-hidden files in this folder
+        files = [
+            e for e in entries
+            if e.is_file() and not e.name.startswith(".") and e.name != FOLDER_META_FILE
+        ]
+
+        meta_path = path / FOLDER_META_FILE
+
+        # Load existing metadata to preserve user descriptions
+        existing: dict = {}
+        if meta_path.is_file():
+            try:
+                existing = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                existing = {}
+
+        merged = {
+            f.name: existing.get(
+                f.name,
+                {"description": "", "size_kb": round(f.stat().st_size / 1024, 2)},
+            )
+            for f in files
+        }
+
+        tag = "[dry-run] would write" if dry_run else "wrote"
+        lines.append(f"{tag} {FOLDER_META_FILE} → {path} ({len(merged)} file(s))")
+
+        if not dry_run:
+            meta_path.write_text(
+                json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+        for entry in entries:
+            if entry.is_dir() and not entry.name.startswith("."):
+                _walk(entry, depth + 1)
+
+    _walk(root, 0)
+    return "\n".join(lines) if lines else "No writable folders found."
+
+
 def scan_folder_descriptions(folder_path: str, max_depth: int = 3) -> str:
     """Recursively scan a folder tree and return a summary of .folder_meta.json files found.
 
@@ -313,10 +392,15 @@ root_agent = Agent(
         "without calling move_and_rename_file().\n"
         "7. Call scan_folder_descriptions() to give the user an overview of what "
         "has been organised so far, or refresh_folder_meta() on any specific folder "
-        "when asked.\n\n"
+        "when asked.\n"
+        "8. When the user asks to scan or write metadata for their home directory or "
+        "any path outside Test_Sandbox, use write_folder_meta_tree() with the "
+        f"appropriate root_path (home = '{BASE_ROOT}', downloads = '{DOWNLOADS_DIR}', "
+        f"organised = '{DEST_ROOT}'). "
+        "Always respect the user's max_depth and dry_run preferences.\n\n"
         "Never invent file names. Never drop or change extensions."
     ),
     tools=[list_files, peek_text_file, inspect_image, move_and_rename_file,
-            refresh_folder_meta, scan_folder_descriptions],
+            refresh_folder_meta, scan_folder_descriptions, write_folder_meta_tree],
     before_tool_callback=_validate_move,
 )
