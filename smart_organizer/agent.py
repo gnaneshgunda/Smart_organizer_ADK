@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 from pathlib import Path
@@ -8,8 +9,12 @@ from google.adk.agents import Agent
 from google.adk.tools import BaseTool
 from google.adk.tools.tool_context import ToolContext
 
-SOURCE = Path.home() / "Downloads" / "Test_Sandbox"
-DEST_ROOT = SOURCE / "Organized"
+BASE_ROOT     = Path.home()
+DOWNLOADS_DIR = BASE_ROOT / "Downloads"
+SOURCE        = DOWNLOADS_DIR / "Test_Sandbox"
+DEST_ROOT     = SOURCE / "Organized"
+
+FOLDER_META_FILE = ".folder_meta.json"
 
 _SKIP_SUFFIXES = {".crdownload", ".tmp"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
@@ -128,12 +133,106 @@ def inspect_image(filename: str) -> str:
     return response.text
 
 
+def refresh_folder_meta(folder_path: str) -> str:
+    """Update .folder_meta.json inside a destination folder after files are moved in.
+
+    Reads the existing .folder_meta.json (if any) so that user-written
+    descriptions are preserved, then merges in a fresh listing of every
+    non-hidden file currently in the folder.  Files that were removed since
+    the last refresh are pruned from the metadata; new files are added with
+    an empty description that the user can fill in later.
+
+    Args:
+        folder_path: Absolute or relative path to the destination folder
+                     (e.g. the category sub-folder under Organized/).
+
+    Returns:
+        A status string describing what was written, or an error message.
+    """
+    folder = Path(folder_path)
+    if not folder.is_dir():
+        return f"Folder not found: {folder_path}"
+
+    meta_path = folder / FOLDER_META_FILE
+
+    # Load existing metadata so user descriptions survive the refresh
+    existing: dict = {}
+    if meta_path.is_file():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            existing = {}
+
+    # Build fresh file list, skipping hidden files and the meta file itself
+    current_files = [
+        e.name for e in folder.iterdir()
+        if e.is_file() and not e.name.startswith(".") and e.name != FOLDER_META_FILE
+    ]
+
+    # Merge: keep existing descriptions, add new entries, drop removed files
+    merged = {
+        name: existing.get(name, {"description": "", "size_kb": round(( folder / name).stat().st_size / 1024, 2)})
+        for name in current_files
+    }
+
+    meta_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
+    return f"Updated {FOLDER_META_FILE} in '{folder.name}' — {len(merged)} file(s) tracked."
+
+
+def scan_folder_descriptions(folder_path: str, max_depth: int = 3) -> str:
+    """Recursively scan a folder tree and return a summary of .folder_meta.json files found.
+
+    Walks up to max_depth levels deep (default 3).  Skips empty directories
+    and directories that raise PermissionError gracefully.
+
+    Args:
+        folder_path: Root folder to start scanning from.
+        max_depth: Maximum recursion depth (default 3, minimum 0).
+
+    Returns:
+        A formatted string listing each folder that has a .folder_meta.json
+        and how many files it tracks, or a message if none are found.
+    """
+    root = Path(folder_path)
+    if not root.is_dir():
+        return f"Folder not found: {folder_path}"
+
+    results: list[str] = []
+
+    def _walk(path: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(path.iterdir())
+        except PermissionError:
+            return
+
+        if not entries:
+            return
+
+        meta = path / FOLDER_META_FILE
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                results.append(f"{path} — {len(data)} file(s) tracked")
+            except (json.JSONDecodeError, OSError):
+                results.append(f"{path} — meta unreadable")
+
+        for entry in entries:
+            if entry.is_dir() and not entry.name.startswith("."):
+                _walk(entry, depth + 1)
+
+    _walk(root, 0)
+    return "\n".join(results) if results else "No .folder_meta.json files found."
+
+
 def move_and_rename_file(filename: str, category_folder: str, clean_name: str) -> str:
     """Move a file from the source folder into Organized/<category_folder>/<clean_name>.
 
     The original file extension is always preserved: if clean_name already
     carries the correct extension it is kept as-is; otherwise the source
-    extension is appended automatically.
+    extension is appended automatically.  After a successful move,
+    .folder_meta.json in the destination folder is refreshed automatically.
 
     Creates intermediate directories as needed. Skips the move (without error)
     if the target path already exists.
@@ -163,7 +262,8 @@ def move_and_rename_file(filename: str, category_folder: str, clean_name: str) -
         return f"Skipped — target already exists: {dest.relative_to(DEST_ROOT.parent)}"
 
     shutil.move(str(src), str(dest))
-    return f"Moved '{filename}' → Organized/{category_folder}/{clean_name}"
+    meta_status = refresh_folder_meta(str(dest_dir))
+    return f"Moved '{filename}' → Organized/{category_folder}/{clean_name} | {meta_status}"
 
 
 def _validate_move(
@@ -207,11 +307,16 @@ root_agent = Agent(
         "Code, Archives, Spreadsheets, Presentations, Data, Misc).\n"
         "5. Produce a clean, lowercase-hyphenated name that reflects the content; "
         "always preserve the original file extension.\n"
-        "6. Call move_and_rename_file() to perform the move — unless the user asked "
+        "6. Call move_and_rename_file() to perform the move (it will auto-refresh "
+        ".folder_meta.json in the destination folder) — unless the user asked "
         "for a **dry-run preview**, in which case describe every planned action "
-        "without calling move_and_rename_file().\n\n"
+        "without calling move_and_rename_file().\n"
+        "7. Call scan_folder_descriptions() to give the user an overview of what "
+        "has been organised so far, or refresh_folder_meta() on any specific folder "
+        "when asked.\n\n"
         "Never invent file names. Never drop or change extensions."
     ),
-    tools=[list_files, peek_text_file, inspect_image, move_and_rename_file],
+    tools=[list_files, peek_text_file, inspect_image, move_and_rename_file,
+            refresh_folder_meta, scan_folder_descriptions],
     before_tool_callback=_validate_move,
 )
