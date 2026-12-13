@@ -126,16 +126,30 @@ def _should_ignore(path: Path) -> bool:
 
 
 class DownloadHandler(FileSystemEventHandler):
-    """Fires the async organise_file coroutine for every qualifying new file."""
+    """Fires the async organise_file coroutine for every qualifying new file.
+
+    Debounces repeated events for the same filename within a 5-second window
+    — watchdog can fire on_created + on_modified + on_moved for a single
+    browser download completing.
+    """
+
+    _DEBOUNCE_SECONDS = 5.0
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         super().__init__()
         self._loop = loop
+        self._seen: dict[str, float] = {}   # filename → last dispatch time
 
     def _dispatch_file(self, path_str: str) -> None:
         path = Path(path_str)
         if _should_ignore(path):
             return
+        now = time.monotonic()
+        last = self._seen.get(path.name, 0.0)
+        if now - last < self._DEBOUNCE_SECONDS:
+            log.debug("[watcher] debounced duplicate event for '%s'", path.name)
+            return
+        self._seen[path.name] = now
         asyncio.run_coroutine_threadsafe(organise_file(path.name), self._loop)
 
     def on_created(self, event: FileCreatedEvent) -> None:
