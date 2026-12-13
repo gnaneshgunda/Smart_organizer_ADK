@@ -52,8 +52,9 @@ When a file lands in Downloads, the agent reads its content (PDF text, PowerPoin
 
 ```
 AI_agents/
-├── watch_downloads.py          # entry point — watchdog + ADK runner
+├── pyproject.toml              # package metadata + dependencies + CLI entry point
 └── smart_organizer/
+    ├── __main__.py             # entry point — watchdog + ADK runner (smart-organizer CLI)
     ├── agent.py                # root_agent definition (imports from tools.py)
     ├── config.py               # all path constants and file-type sets
     ├── keywords.py             # extract topic keywords from filenames
@@ -61,8 +62,9 @@ AI_agents/
     ├── inspector.py            # inspect_file for PDF/pptx/docx/image/text
     ├── metadata.py             # infer_folder_description, refresh, write_tree, scan
     ├── tools.py                # ADK tool functions + validate_move callback
-    ├── __init__.py
-    └── .env                    # GOOGLE_API_KEY (not committed)
+    ├── __init__.py             # public API exports
+    ├── .env                    # GOOGLE_API_KEY (not committed)
+    └── .env.example            # template for new installs
 ```
 
 ### Module responsibilities
@@ -76,7 +78,7 @@ AI_agents/
 | `metadata.py` | Reads and writes `.folder_meta.json`; calls Gemini to generate keyword-dense descriptions with sibling-folder exclusion clauses |
 | `tools.py` | Wraps everything into ADK tool functions; `find_file` for semantic log search; `validate_move` path-traversal guard |
 | `agent.py` | Defines `root_agent` with model, instruction, tool list, and callback — nothing else |
-| `watch_downloads.py` | Watchdog observer → async ADK runner; 503 exponential-backoff retry (5 s / 15 s / 30 s) |
+| `__main__.py` | Watchdog observer → async ADK runner; 503 exponential-backoff retry (5 s / 15 s / 30 s) |
 
 ---
 
@@ -156,33 +158,25 @@ print(find_file("pipelining DMA"))
 - Python 3.11+
 - A Google AI Studio API key with access to `gemini-2.5-flash` and `gemini-embedding-001`
 
-### 1. Clone and install dependencies
+### 1. Clone and install
 
 ```bash
 git clone https://github.com/gnaneshgunda/Smart_organizer_ADK.git
 cd Smart_organizer_ADK
-pip install google-adk google-genai watchdog python-dotenv pypdf python-pptx python-docx
+pip install .
 ```
 
 > If you are on a system-managed Python (e.g. Ubuntu 24.04), add `--break-system-packages`.
+> All dependencies including the pinned opentelemetry versions are declared in `pyproject.toml` and installed automatically.
 
-### 2. Pin opentelemetry (required for ADK 2.16.1)
-
-```bash
-pip install \
-  opentelemetry-api==1.45.2 \
-  opentelemetry-sdk==1.45.2 \
-  opentelemetry-semantic-conventions==0.66b2
-```
-
-### 3. Add your API key
+### 2. Add your API key
 
 ```bash
-echo "GOOGLE_API_KEY=your_key_here" > smart_organizer/.env
-echo "GOOGLE_GENAI_USE_ENTERPRISE=0"  >> smart_organizer/.env
+cp smart_organizer/.env.example smart_organizer/.env
+# then edit smart_organizer/.env and paste your key
 ```
 
-### 4. Write folder metadata for your directory tree
+### 3. Write folder metadata for your directory tree
 
 Run this once to scan your Desktop and Documents, generate keyword-dense descriptions for every folder, and build the embedding index:
 
@@ -192,24 +186,26 @@ from dotenv import load_dotenv
 from pathlib import Path
 load_dotenv(Path("smart_organizer/.env"))
 
-from smart_organizer.metadata import write_folder_meta_tree
-from smart_organizer.embeddings import build_folder_index
+from smart_organizer import write_folder_meta_tree, build_folder_index
 
-# Write metadata for every folder under Desktop and Documents
 print(write_folder_meta_tree(str(Path.home() / "Desktop")))
 print(write_folder_meta_tree(str(Path.home() / "Documents")))
-
-# Build the vector index
 print(build_folder_index())
 EOF
 ```
 
 This will make several Gemini API calls (one per folder, 4 s apart to stay within the 15 RPM free-tier limit). For ~40 folders it takes about 3 minutes.
 
-### 5. Start the watcher
+### 4. Start the watcher
 
 ```bash
-python3 watch_downloads.py
+smart-organizer
+```
+
+Or equivalently:
+
+```bash
+python -m smart_organizer
 ```
 
 Drop any file into `~/Downloads` and watch it get routed automatically.
@@ -225,8 +221,7 @@ Whenever you add new folders or want to refresh descriptions:
 python3 -c "
 from dotenv import load_dotenv; from pathlib import Path
 load_dotenv(Path('smart_organizer/.env'))
-from smart_organizer.metadata import write_folder_meta_tree
-from smart_organizer.embeddings import build_folder_index
+from smart_organizer import write_folder_meta_tree, build_folder_index
 print(write_folder_meta_tree(str(Path.home() / 'Desktop/Semesters')))
 print(build_folder_index())
 "
@@ -272,7 +267,7 @@ All paths and model names live in `smart_organizer/config.py`:
 ## Known constraints
 
 - **Free-tier rate limits**: `gemini-2.5-flash` is capped at 15 RPM. `_infer_folder_description` sleeps 4 s after each call. `gemini-embedding-001` is capped at 1500 RPM — the index builder sleeps 0.1 s between calls.
-- **503 transient errors**: `watch_downloads.py` retries up to 3 times with 5 s / 15 s / 30 s backoff.
+- **503 transient errors**: the watcher retries up to 3 times with 5 s / 15 s / 30 s backoff.
 - **opentelemetry version**: ADK 2.16.1 requires `opentelemetry-api==1.45.2`. Upgrading to 1.46.x breaks `get_logger()`.
 - **Index staleness**: The vector index is a file on disk. If you move or rename folders, re-run `build_folder_index()` to refresh it.
 - **`find_file` API cost**: each non-filename-matched log entry costs one `embed()` call during search. For large logs (100+ entries) this adds latency. Pre-embedding previews at write time would eliminate this if it becomes a problem.

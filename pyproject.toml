@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=72"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "smart-organizer"
+version = "0.1.0"
+description = "Watches ~/Downloads and moves every new file into the most semantically relevant folder using Gemini embeddings."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "google-adk",
+    "google-genai",
+    "watchdog",
+    "python-dotenv",
+    "pypdf",
+    "python-pptx",
+    "python-docx",
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-semantic-conventions==0.66b2",
+]
+
+[project.scripts]
+smart-organizer = "smart_organizer.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["smart_organizer*"]
+
+[tool.setuptools.package-data]
+smart_organizer = [".env.example"]
