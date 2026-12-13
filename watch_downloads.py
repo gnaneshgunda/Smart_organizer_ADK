@@ -9,6 +9,11 @@ import os
 import time
 from pathlib import Path
 
+try:
+    from google.genai.errors import ServerError as _GenaiServerError
+except ImportError:
+    _GenaiServerError = Exception
+
 from dotenv import load_dotenv
 
 from watchdog.events import FileCreatedEvent, FileMovedEvent, FileSystemEventHandler
@@ -39,48 +44,56 @@ runner = Runner(
 )
 
 
-async def organise_file(filename: str) -> None:
-    """Create a fresh session and ask the agent to organise one specific file."""
+async def _run_agent(filename: str) -> None:
+    """Single attempt: create session and stream agent events."""
     session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
-
     prompt = (
         f"New file in Downloads: '{filename}'. "
         f"Call route_file_to_best_folder(filename='{filename}') to inspect and move it."
     )
-
-    print(f"\n{'─' * 60}")
-    print(f"[watcher] New file detected: {filename}")
-    print(f"[watcher] Sending to agent …")
-    print(f"{'─' * 60}")
-
     async for event in runner.run_async(
         user_id=USER_ID,
         session_id=session.id,
-        new_message=types.Content(
-            role="user",
-            parts=[types.Part(text=prompt)],
-        ),
+        new_message=types.Content(role="user", parts=[types.Part(text=prompt)]),
     ):
-        # Tool call — show which tool the agent is invoking and with what args
         for fc in event.get_function_calls():
             args_str = ", ".join(f"{k}={v!r}" for k, v in fc.args.items())
             print(f"  [tool call]  {fc.name}({args_str})")
-
-        # Tool response — show what the tool returned
         for fr in event.get_function_responses():
             response_text = str(fr.response).strip()
-            # Truncate long responses (e.g. peek_text_file output) for readability
             if len(response_text) > 200:
                 response_text = response_text[:200] + " …"
             print(f"  [tool result] {fr.name} → {response_text}")
-
-        # Final text response from the agent
         if event.is_final_response() and event.content and event.content.parts:
             final_text = "".join(
                 p.text for p in event.content.parts if hasattr(p, "text") and p.text
             )
             if final_text:
                 print(f"\n[agent] {final_text.strip()}")
+
+
+async def organise_file(filename: str) -> None:
+    """Route a file through the agent with exponential-backoff retry on 503."""
+    print(f"\n{'─' * 60}")
+    print(f"[watcher] New file detected: {filename}")
+    print(f"[watcher] Sending to agent …")
+    print(f"{'─' * 60}")
+
+    delays = [5, 15, 30]
+    for attempt, delay in enumerate(delays, start=1):
+        try:
+            await _run_agent(filename)
+            return
+        except _GenaiServerError as exc:
+            if "503" in str(exc) and attempt < len(delays):
+                print(f"[watcher] 503 from API — retrying in {delay}s (attempt {attempt}/{len(delays)}) …")
+                await asyncio.sleep(delay)
+            else:
+                print(f"[watcher] API error after {attempt} attempt(s): {exc}")
+                return
+        except Exception as exc:
+            print(f"[watcher] Unexpected error: {exc}")
+            return
 
 
 def _should_ignore(path: Path) -> bool:

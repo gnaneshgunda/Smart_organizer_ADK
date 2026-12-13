@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -12,139 +14,105 @@ from google.adk.tools.tool_context import ToolContext
 
 BASE_ROOT     = Path.home()
 DOWNLOADS_DIR = BASE_ROOT / "Downloads"
-SOURCE        = DOWNLOADS_DIR          # watch the real Downloads folder
-DEST_ROOT     = BASE_ROOT / "Desktop"  # search for best destination under Desktop
+SOURCE        = DOWNLOADS_DIR
+DEST_ROOT     = BASE_ROOT / "Desktop"
 
 FOLDER_META_FILE  = ".folder_meta.json"
-META_SEARCH_ROOTS = [                  # trees scanned when routing a new file
+FOLDER_INDEX_FILE = BASE_ROOT / ".smart_organizer_index.json"
+META_SEARCH_ROOTS = [
     BASE_ROOT / "Desktop",
     BASE_ROOT / "Documents",
 ]
 
-_SKIP_SUFFIXES = {".crdownload", ".tmp"}
+_EMBED_MODEL    = "models/gemini-embedding-001"
+_SKIP_SUFFIXES  = {".crdownload", ".tmp"}
 _IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
-_MIME_MAP = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
-_TEXT_SUFFIXES = {
+_MIME_MAP       = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+_TEXT_SUFFIXES  = {
     ".txt", ".md", ".csv", ".json", ".xml", ".yaml", ".yml",
     ".py", ".js", ".ts", ".html", ".css", ".sh", ".log", ".ini", ".toml",
 }
 
-
-def list_files() -> list[dict]:
-    """Return metadata for every non-hidden, completed file in the source folder.
-
-    Skips files whose extension is in {.crdownload, .tmp} and any file whose
-    name starts with a dot.
-
-    Returns:
-        A list of dicts, each with keys:
-            - filename (str): bare file name including extension.
-            - extension (str): lower-cased extension, e.g. ".pdf".
-            - size_kb (float): file size rounded to 2 decimal places.
-    """
-    results = []
-    for entry in SOURCE.iterdir():
-        if not entry.is_file():
-            continue
-        if entry.name.startswith("."):
-            continue
-        if entry.suffix.lower() in _SKIP_SUFFIXES:
-            continue
-        results.append({
-            "filename": entry.name,
-            "extension": entry.suffix.lower(),
-            "size_kb": round(entry.stat().st_size / 1024, 2),
-        })
-    return results
+# Words that carry no topic signal — stripped before keyword extraction
+_STOPWORDS = {
+    "module", "part", "the", "and", "for", "of", "in", "to", "a", "an",
+    "with", "on", "is", "are", "was", "pdf", "pptx", "ppt", "docx", "doc",
+    "updated", "new", "final", "v1", "v2", "notes", "note", "lec", "lecture",
+    "topic", "week", "lab", "assignment", "solutions", "solution", "questions",
+    "question", "tut", "tutorial", "sheet", "intro", "introduction", "basics",
+    "fundamentals", "p1", "p2", "p3", "p4", "q1", "q2", "q3",
+}
 
 
-def peek_text_file(filename: str) -> str:
-    """Read up to 600 characters from a text/code file, or the first page of a PDF.
+# ── keyword extraction ────────────────────────────────────────────────────────
 
-    For PDF files, attempts to extract text via pypdf; falls back to a notice
-    if pypdf is not installed or the PDF has no extractable text.
-    For all other recognised text/code extensions, reads raw UTF-8 content.
-
-    Args:
-        filename: Bare file name (no path) of a file inside the source folder.
-
-    Returns:
-        A string containing the extracted preview, or an explanatory message
-        if the file type is unsupported or unreadable.
-    """
-    path = SOURCE / filename
-    if not path.is_file():
-        return f"File not found: {filename}"
-
-    ext = path.suffix.lower()
-
-    if ext == ".pdf":
-        try:
-            from pypdf import PdfReader  # type: ignore
-            reader = PdfReader(str(path))
-            text = reader.pages[0].extract_text() or ""
-            return text[:600] if text else "[PDF has no extractable text on page 1]"
-        except ImportError:
-            return "[pypdf not installed — cannot preview PDF content]"
-        except Exception as exc:
-            return f"[PDF read error: {exc}]"
-
-    if ext in _TEXT_SUFFIXES:
-        try:
-            return path.read_text(encoding="utf-8", errors="replace")[:600]
-        except Exception as exc:
-            return f"[Read error: {exc}]"
-
-    return f"[Unsupported file type for preview: {ext}]"
+def _extract_keywords(filenames: list[str]) -> list[str]:
+    """Pull meaningful topic words out of a list of filenames."""
+    seen: set[str] = set()
+    keywords: list[str] = []
+    for name in filenames:
+        stem = Path(name).stem
+        # split on non-alpha boundaries, camelCase, and underscores
+        tokens = re.sub(r"([a-z])([A-Z])", r"\1 \2", stem)
+        tokens = re.split(r"[^a-zA-Z]+", tokens)
+        for tok in tokens:
+            tok = tok.strip()
+            if len(tok) < 3:
+                continue
+            if tok.lower() in _STOPWORDS:
+                continue
+            if tok.lower() not in seen:
+                seen.add(tok.lower())
+                keywords.append(tok)
+    return keywords[:30]
 
 
-def inspect_image(filename: str) -> str:
-    """Summarize what an image depicts and suggest a descriptive filename.
+# ── embedding helpers ─────────────────────────────────────────────────────────
 
-    Reads the raw bytes of a .jpg, .jpeg, .png, or .webp file from the source
-    folder and sends them to gemini-2.5-flash via the Gemini API.  The model
-    returns a short description of the image content (e.g. receipt, code
-    screenshot, lecture slide, photo) and a suggested snake_case filename
-    without extension.
-
-    Args:
-        filename: Bare file name (no path) of an image inside the source folder.
-
-    Returns:
-        A string with the model's description and filename suggestion, or an
-        explanatory error message if the file is missing or the type is unsupported.
-    """
-    path = SOURCE / filename
-    if not path.is_file():
-        return f"File not found: {filename}"
-
-    ext = path.suffix.lower()
-    if ext not in _IMAGE_SUFFIXES:
-        return f"Unsupported image type: {ext}. Supported: {sorted(_IMAGE_SUFFIXES)}"
-
-    image_bytes = path.read_bytes()
-    mime_type = _MIME_MAP[ext]
-
+def _embed(text: str) -> list[float]:
     client = genai.Client()
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            "Describe what this image depicts in one or two sentences "
-            "(e.g. receipt, code screenshot, lecture slide, nature photo, diagram). "
-            "Then suggest a concise descriptive filename in snake_case without extension.",
-            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-        ],
-    )
-    return response.text
+    r = client.models.embed_content(model=_EMBED_MODEL, contents=text)
+    return r.embeddings[0].values
 
 
-def _load_all_folder_descriptions(max_depth: int = 4) -> dict[str, str]:
-    """Walk META_SEARCH_ROOTS and return {absolute_folder_path: folder_description}."""
-    mapping: dict[str, str] = {}
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na  = math.sqrt(sum(x * x for x in a))
+    nb  = math.sqrt(sum(x * x for x in b))
+    return dot / (na * nb) if na and nb else 0.0
 
-    def _walk(path: Path, depth: int) -> None:
-        if depth > max_depth:
-            return
+
+# ── folder index ──────────────────────────────────────────────────────────────
+
+def _load_index() -> dict[str, list[float]]:
+    if FOLDER_INDEX_FILE.is_file():
+        try:
+            return json.loads(FOLDER_INDEX_FILE.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _save_index(index: dict[str, list[float]]) -> None:
+    FOLDER_INDEX_FILE.write_text(json.dumps(index), encoding="utf-8")
+
+
+def build_folder_index() -> str:
+    """Walk all META_SEARCH_ROOTS (no depth limit), embed every folder_description,
+    and save the vector index to ~/.smart_organizer_index.json.
+
+    Call this once after writing/updating folder metadata, and again whenever
+    new folders are added.  Existing entries whose description has not changed
+    are reused from the cache to avoid redundant API calls.
+
+    Returns:
+        Summary string: how many folders indexed / skipped / failed.
+    """
+    existing = _load_index()
+    # Build a map of path → current description so we can detect changes
+    desc_map: dict[str, str] = {}
+
+    def _walk(path: Path) -> None:
         try:
             entries = list(path.iterdir())
         except PermissionError:
@@ -155,40 +123,111 @@ def _load_all_folder_descriptions(max_depth: int = 4) -> dict[str, str]:
                 data = json.loads(meta.read_text(encoding="utf-8"))
                 desc = data.get("folder_description", "").strip()
                 if desc:
-                    mapping[str(path)] = desc
+                    desc_map[str(path)] = desc
             except (json.JSONDecodeError, OSError):
                 pass
-        for entry in entries:
-            if entry.is_dir() and not entry.name.startswith("."):
-                _walk(entry, depth + 1)
+        for e in entries:
+            if e.is_dir() and not e.name.startswith("."):
+                _walk(e)
 
     for root in META_SEARCH_ROOTS:
         if root.is_dir():
-            _walk(root, 0)
-    return mapping
+            _walk(root)
+
+    new_index: dict[str, list[float]] = {}
+    indexed = skipped = failed = 0
+
+    # Encode path+description together so a rename or description edit forces re-embed
+    for path, desc in desc_map.items():
+        cache_key = f"{path}||{desc}"
+        if cache_key in existing:
+            new_index[cache_key] = existing[cache_key]
+            skipped += 1
+            continue
+        try:
+            new_index[cache_key] = _embed(f"{Path(path).name}: {desc}")
+            indexed += 1
+            time.sleep(0.1)   # stay well within 1500 RPM embedding limit
+        except Exception as exc:
+            failed += 1
+
+    _save_index(new_index)
+    return f"Folder index built: {indexed} embedded, {skipped} cached, {failed} failed. Total: {len(new_index)}."
 
 
-def route_file_to_best_folder(filename: str) -> str:
-    """Inspect a file in ~/Downloads, then move it to the best matching folder.
+def _retrieve_top_k(file_description: str, k: int = 5) -> list[tuple[str, str]]:
+    """Embed file_description and return the top-k (path, description) pairs by cosine similarity."""
+    index = _load_index()
+    if not index:
+        return []
 
-    Internally peeks at the file content (text/PDF/image/Office) to build a
-    description, then loads all known folder_descriptions from META_SEARCH_ROOTS
-    and asks Gemini to pick the single best destination path.
+    query_vec = _embed(file_description)
+
+    scored: list[tuple[float, str, str]] = []
+    for cache_key, vec in index.items():
+        path, desc = cache_key.split("||", 1)
+        score = _cosine(query_vec, vec)
+        scored.append((score, path, desc))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [(path, desc) for _, path, desc in scored[:k]]
+
+
+# ── folder description inference ──────────────────────────────────────────────
+
+def _infer_folder_description(
+    folder_name: str,
+    filenames: list[str],
+    sibling_names: list[str] | None = None,
+) -> str:
+    """Ask Gemini for a rich, keyword-dense description of a folder.
+
+    The prompt includes topic keywords extracted from filenames so the
+    description embeds discriminating terms (e.g. 'pipelining', 'DMA')
+    rather than generic phrases like 'lecture slides and notes'.
 
     Args:
-        filename: Bare file name sitting in ~/Downloads.
+        folder_name:   Bare name of the folder (e.g. 'COA').
+        filenames:     Non-hidden files currently in the folder.
+        sibling_names: Names of sibling folders (same parent) so Gemini can
+                       write an exclusion clause distinguishing this folder.
 
     Returns:
-        A status string describing where the file was moved, or an error.
+        A 2–3 sentence description string, or '' on failure.
     """
-    src = SOURCE / filename
-    if not src.is_file():
-        return f"Source file not found: {filename}"
+    keywords = _extract_keywords(filenames)
+    kw_str   = ", ".join(keywords) if keywords else "(no files yet)"
+    sib_str  = ", ".join(sibling_names) if sibling_names else "none"
 
+    client = genai.Client()
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=(
+                f"Folder name: '{folder_name}'\n"
+                f"Topic keywords extracted from filenames: {kw_str}\n"
+                f"Sibling folders (same parent): {sib_str}\n\n"
+                "Write a 2-sentence description for this folder that:\n"
+                "1. States exactly what subject/project this folder is for.\n"
+                "2. Lists the specific topic keywords above so they appear verbatim in the description.\n"
+                "3. If sibling folders exist, ends with 'Does NOT contain: <sibling topics>'.\n"
+                "Be specific and dense with topic terms. No generic phrases like "
+                "'study materials' or 'lecture slides' alone — always name the actual subject.\n"
+                "Reply with only the description, no quotes, no bullet points."
+            ),
+        )
+        time.sleep(4)   # 15 RPM free-tier guard
+        return response.text.strip()
+    except Exception:
+        time.sleep(4)
+        return ""
+
+
+# ── file content inspection ───────────────────────────────────────────────────
+
+def _inspect_file(src: Path) -> str:
+    """Return a content description string for any supported file type."""
     ext = src.suffix.lower()
-
-    # ── Step 1: build a content description ──────────────────────────────────
-    file_description = ""
 
     if ext in _IMAGE_SUFFIXES:
         try:
@@ -200,80 +239,141 @@ def route_file_to_best_folder(filename: str) -> str:
                     types.Part.from_bytes(data=src.read_bytes(), mime_type=_MIME_MAP[ext]),
                 ],
             )
-            file_description = response.text.strip()
-        except Exception as exc:
-            file_description = f"Image file: {filename}"
+            return response.text.strip()
+        except Exception:
+            return f"Image file: {src.name}"
 
-    elif ext == ".pdf":
+    if ext == ".pdf":
         try:
             from pypdf import PdfReader  # type: ignore
             text = PdfReader(str(src)).pages[0].extract_text() or ""
-            file_description = text[:400]
+            return text[:600] if text else f"PDF file: {src.name}"
         except Exception:
-            file_description = f"PDF file: {filename}"
+            return f"PDF file: {src.name}"
 
-    elif ext in {".pptx", ".ppt"}:
+    if ext in {".pptx", ".ppt"}:
         try:
             from pptx import Presentation  # type: ignore
             prs = Presentation(str(src))
             texts = []
             for i, slide in enumerate(prs.slides):
-                if i >= 3:
+                if i >= 5:
                     break
                 for shape in slide.shapes:
                     if hasattr(shape, "text") and shape.text.strip():
                         texts.append(shape.text.strip())
-            file_description = " | ".join(texts)[:400] or f"PowerPoint file: {filename}"
+            return " | ".join(texts)[:600] or f"PowerPoint file: {src.name}"
         except ImportError:
-            file_description = f"PowerPoint presentation: {filename}"
+            return f"PowerPoint file: {src.name}"
         except Exception:
-            file_description = f"PowerPoint file: {filename}"
+            return f"PowerPoint file: {src.name}"
 
-    elif ext in {".docx", ".doc"}:
+    if ext in {".docx", ".doc"}:
         try:
             from docx import Document  # type: ignore
             doc = Document(str(src))
-            file_description = " ".join(p.text for p in doc.paragraphs[:6] if p.text.strip())[:400]
+            return " ".join(p.text for p in doc.paragraphs[:8] if p.text.strip())[:600]
         except ImportError:
-            file_description = f"Word document: {filename}"
+            return f"Word document: {src.name}"
         except Exception:
-            file_description = f"Word document: {filename}"
+            return f"Word document: {src.name}"
 
-    elif ext in _TEXT_SUFFIXES:
+    if ext in _TEXT_SUFFIXES:
         try:
-            file_description = src.read_text(encoding="utf-8", errors="replace")[:400]
+            return src.read_text(encoding="utf-8", errors="replace")[:600]
         except Exception:
-            file_description = f"Text file: {filename}"
+            return f"Text file: {src.name}"
 
-    else:
-        file_description = f"File named '{filename}' with extension '{ext}'"
+    return f"File '{src.name}' with extension '{ext}'"
 
-    # ── Step 2: pick best destination via Gemini ──────────────────────────────
-    folder_map = _load_all_folder_descriptions()
-    if not folder_map:
-        return "No folder metadata found — run write_folder_meta_tree first."
 
-    listing = "\n".join(f"  {path}: {desc}" for path, desc in folder_map.items())
+# ── tools ─────────────────────────────────────────────────────────────────────
 
+def peek_text_file(filename: str) -> str:
+    """Read up to 600 characters from a text/code file or the first page of a PDF.
+
+    Args:
+        filename: Bare file name inside the source folder.
+
+    Returns:
+        Extracted preview string, or an explanatory message.
+    """
+    path = SOURCE / filename
+    if not path.is_file():
+        return f"File not found: {filename}"
+    return _inspect_file(path)
+
+
+def inspect_image(filename: str) -> str:
+    """Summarize what an image depicts and suggest a descriptive filename.
+
+    Args:
+        filename: Bare file name of a .jpg/.jpeg/.png/.webp inside the source folder.
+
+    Returns:
+        Model description + filename suggestion, or an error message.
+    """
+    path = SOURCE / filename
+    if not path.is_file():
+        return f"File not found: {filename}"
+    ext = path.suffix.lower()
+    if ext not in _IMAGE_SUFFIXES:
+        return f"Unsupported image type: {ext}"
+    return _inspect_file(path)
+
+
+def route_file_to_best_folder(filename: str) -> str:
+    """Inspect a file in ~/Downloads and move it to the best matching folder.
+
+    Steps:
+      1. Extract content description from the file (PDF/pptx/docx/image/text).
+      2. Embed the description and retrieve the top-5 candidate folders from
+         the vector index (falls back to full scan if index is missing).
+      3. Ask Gemini to pick the single best folder from those 5 candidates.
+      4. Move the file and refresh folder metadata.
+
+    Args:
+        filename: Bare file name sitting in ~/Downloads.
+
+    Returns:
+        Status string with destination path, or an error message.
+    """
+    src = SOURCE / filename
+    if not src.is_file():
+        return f"Source file not found: {filename}"
+
+    # Step 1 — content description
+    file_description = _inspect_file(src)
+
+    # Step 2 — retrieve top-5 candidates via embedding similarity
+    candidates = _retrieve_top_k(file_description, k=5)
+
+    # Fallback: if index is empty, load all descriptions directly
+    if not candidates:
+        candidates = list(_load_all_folder_descriptions().items())
+    if not candidates:
+        return "No folder metadata found — run build_folder_index or write_folder_meta_tree first."
+
+    listing = "\n".join(f"  {path}: {desc}" for path, desc in candidates)
+
+    # Step 3 — Gemini picks from the short candidate list
     client = genai.Client()
     response = client.models.generate_content(
         model="gemini-2.5-flash",
         contents=(
             f"File: '{filename}'\n"
-            f"Content preview: {file_description}\n\n"
-            f"Available folders:\n{listing}\n\n"
+            f"Content: {file_description}\n\n"
+            f"Top candidate folders (pre-ranked by semantic similarity):\n{listing}\n\n"
             "Rules:\n"
-            "1. ALWAYS prefer the most specific matching folder over a generic one. "
-            "A folder named after a specific course (e.g. COA, Algorithms-II, Compilers) "
-            "beats a generic folder like Study_helper or Documents.\n"
-            "2. Match on subject keywords in the content preview against folder descriptions.\n"
-            "3. Reply with ONLY the absolute path of the best folder, nothing else."
+            "1. Pick the folder whose description best matches the file content.\n"
+            "2. Prefer the most specific folder — a named course folder (COA, Compilers, GTA) "
+            "beats a generic one (Study_helper, Documents, Desktop).\n"
+            "3. Reply with ONLY the absolute path of the chosen folder, nothing else."
         ),
     )
 
     dest_dir = Path(response.text.strip().strip('"').strip("'"))
 
-    # Safety: destination must stay inside one of the search roots
     if not any(str(dest_dir.resolve()).startswith(str(r.resolve())) for r in META_SEARCH_ROOTS):
         return f"Blocked: suggested destination '{dest_dir}' is outside allowed roots."
 
@@ -287,71 +387,68 @@ def route_file_to_best_folder(filename: str) -> str:
     return f"Moved '{filename}' → {dest}  [content: {file_description[:80]}...]"
 
 
-def _infer_folder_description(folder_name: str, sample_files: list[str]) -> str:
-    """Ask Gemini for a one-line description of what a folder is for."""
-    sample = ", ".join(sample_files[:15]) or "(empty)"
-    client = genai.Client()
-    try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=(
-                f"Folder name: '{folder_name}'\n"
-                f"Sample files: {sample}\n\n"
-                "In one concise sentence (max 20 words), describe what kind of files "
-                "belong in this folder and what it is used for. "
-                "Reply with only the sentence, no quotes."
-            ),
-        )
-        time.sleep(4)  # stay within 15 RPM free-tier limit
-        return response.text.strip()
-    except Exception:
-        time.sleep(4)
-        return ""  # leave blank; will be inferred on next refresh
+def _load_all_folder_descriptions() -> dict[str, str]:
+    """Walk META_SEARCH_ROOTS (no depth limit) and return {path: description}."""
+    mapping: dict[str, str] = {}
+
+    def _walk(path: Path) -> None:
+        try:
+            entries = list(path.iterdir())
+        except PermissionError:
+            return
+        meta = path / FOLDER_META_FILE
+        if meta.is_file():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                desc = data.get("folder_description", "").strip()
+                if desc:
+                    mapping[str(path)] = desc
+            except (json.JSONDecodeError, OSError):
+                pass
+        for e in entries:
+            if e.is_dir() and not e.name.startswith("."):
+                _walk(e)
+
+    for root in META_SEARCH_ROOTS:
+        if root.is_dir():
+            _walk(root)
+    return mapping
 
 
 def refresh_folder_meta(folder_path: str) -> str:
-    """Update .folder_meta.json inside a destination folder after files are moved in.
+    """Update .folder_meta.json inside a folder after files are moved in.
 
-    Reads the existing .folder_meta.json (if any) so that user-written
-    descriptions are preserved, then merges in a fresh listing of every
-    non-hidden file currently in the folder.  Files that were removed since
-    the last refresh are pruned from the metadata; new files are added with
-    an empty description that the user can fill in later.
+    Preserves existing folder_description and file entries; adds new files;
+    prunes removed files.
 
     Args:
-        folder_path: Absolute or relative path to the destination folder
-                     (e.g. the category sub-folder under Organized/).
+        folder_path: Absolute path to the destination folder.
 
     Returns:
-        A status string describing what was written, or an error message.
+        Status string.
     """
     folder = Path(folder_path)
     if not folder.is_dir():
         return f"Folder not found: {folder_path}"
 
     meta_path = folder / FOLDER_META_FILE
-
-    # Load existing metadata so user descriptions survive the refresh
     existing: dict = {}
     if meta_path.is_file():
         try:
             existing = json.loads(meta_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            existing = {}
+            pass
 
-    # Build fresh file list, skipping hidden files and the meta file itself
     current_files = [
         e.name for e in folder.iterdir()
         if e.is_file() and not e.name.startswith(".") and e.name != FOLDER_META_FILE
     ]
 
-    # Preserve existing folder_description or generate a new one
     folder_description = existing.get("folder_description") or \
         _infer_folder_description(folder.name, current_files)
 
-    # Merge: keep existing file entries, add new ones, drop removed files
-    files_meta = existing.get("files", existing)  # back-compat: old format had no nesting
-    if "folder_description" in files_meta:         # old format — files were at top level
+    files_meta = existing.get("files", existing)
+    if "folder_description" in files_meta:
         files_meta = {k: v for k, v in files_meta.items() if k != "folder_description"}
 
     merged_files = {
@@ -364,30 +461,22 @@ def refresh_folder_meta(folder_path: str) -> str:
     return f"Updated {FOLDER_META_FILE} in '{folder.name}' — {len(merged_files)} file(s) tracked."
 
 
-def write_folder_meta_tree(
-    root_path: str,
-    max_depth: int = 2,
-    dry_run: bool = False,
-) -> str:
-    """Walk a directory tree and write .folder_meta.json into every folder found.
+def write_folder_meta_tree(root_path: str, dry_run: bool = False) -> str:
+    """Walk a directory tree (no depth limit) and write .folder_meta.json into every folder.
 
-    Each .folder_meta.json records the non-hidden files in that folder.  Any
-    existing user-written descriptions are preserved (same merge logic as
-    refresh_folder_meta).  Hidden directories (name starts with '.') and
-    directories that raise PermissionError are silently skipped.
+    Generates rich, keyword-dense descriptions by extracting topic terms from
+    filenames and passing sibling folder names so each description explicitly
+    states what the folder does NOT contain.
 
-    Use root_path=str(BASE_ROOT) to target the user's home directory.
-    Use root_path=str(DEST_ROOT) to target only the Organized sub-folders.
+    Existing user-written descriptions are preserved unless force=True is
+    simulated by deleting the meta file first.
 
     Args:
-        root_path:  Absolute path of the directory tree to process.
-        max_depth:  How many levels deep to descend (default 2).
-        dry_run:    If True, report what *would* be written without touching
-                    any files on disk.
+        root_path: Absolute path of the directory tree to process.
+        dry_run:   If True, report what would be written without touching disk.
 
     Returns:
-        A summary string listing every folder processed (or that would be
-        processed in dry-run mode), plus a count of files tracked per folder.
+        Summary of folders processed.
     """
     root = Path(root_path)
     if not root.is_dir():
@@ -395,78 +484,69 @@ def write_folder_meta_tree(
 
     lines: list[str] = []
 
-    def _walk(path: Path, depth: int) -> None:
-        if depth > max_depth:
-            return
+    def _walk(path: Path) -> None:
         try:
             entries = list(path.iterdir())
         except PermissionError:
             return
 
-        # Collect non-hidden files in this folder
         files = [
             e for e in entries
             if e.is_file() and not e.name.startswith(".") and e.name != FOLDER_META_FILE
         ]
+        subdirs = [e for e in entries if e.is_dir() and not e.name.startswith(".")]
 
         meta_path = path / FOLDER_META_FILE
-
-        # Load existing metadata to preserve user descriptions
         existing: dict = {}
         if meta_path.is_file():
             try:
                 existing = json.loads(meta_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
-                existing = {}
+                pass
 
-        # Preserve existing folder_description or generate a new one
+        # Sibling folder names help Gemini write the "Does NOT contain" clause
+        try:
+            sibling_names = [
+                e.name for e in path.parent.iterdir()
+                if e.is_dir() and not e.name.startswith(".") and e != path
+            ]
+        except (PermissionError, OSError):
+            sibling_names = []
+
         folder_description = existing.get("folder_description") or \
-            _infer_folder_description(path.name, [f.name for f in files])
+            _infer_folder_description(path.name, [f.name for f in files], sibling_names)
 
-        # Back-compat: old format stored files at top level
         files_meta = existing.get("files", existing)
         if "folder_description" in files_meta:
             files_meta = {k: v for k, v in files_meta.items() if k != "folder_description"}
 
         merged = {
-            f.name: files_meta.get(
-                f.name,
-                {"description": "", "size_kb": round(f.stat().st_size / 1024, 2)},
-            )
+            f.name: files_meta.get(f.name, {"description": "", "size_kb": round(f.stat().st_size / 1024, 2)})
             for f in files
         }
 
         output = {"folder_description": folder_description, "files": merged}
-
-        tag = "[dry-run] would write" if dry_run else "wrote"
-        lines.append(f"{tag} {FOLDER_META_FILE} → {path} — {folder_description!r} ({len(merged)} file(s))")
+        tag = "[dry-run]" if dry_run else "wrote"
+        lines.append(f"{tag} {path} — {folder_description[:80]!r} ({len(merged)} files)")
 
         if not dry_run:
-            meta_path.write_text(
-                json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8"
-            )
+            meta_path.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        for entry in entries:
-            if entry.is_dir() and not entry.name.startswith("."):
-                _walk(entry, depth + 1)
+        for sub in subdirs:
+            _walk(sub)
 
-    _walk(root, 0)
+    _walk(root)
     return "\n".join(lines) if lines else "No writable folders found."
 
 
-def scan_folder_descriptions(folder_path: str, max_depth: int = 3) -> str:
+def scan_folder_descriptions(folder_path: str) -> str:
     """Recursively scan a folder tree and return a summary of .folder_meta.json files found.
-
-    Walks up to max_depth levels deep (default 3).  Skips empty directories
-    and directories that raise PermissionError gracefully.
 
     Args:
         folder_path: Root folder to start scanning from.
-        max_depth: Maximum recursion depth (default 3, minimum 0).
 
     Returns:
-        A formatted string listing each folder that has a .folder_meta.json
-        and how many files it tracks, or a message if none are found.
+        Formatted string listing each folder with its description and file count.
     """
     root = Path(folder_path)
     if not root.is_dir():
@@ -474,52 +554,37 @@ def scan_folder_descriptions(folder_path: str, max_depth: int = 3) -> str:
 
     results: list[str] = []
 
-    def _walk(path: Path, depth: int) -> None:
-        if depth > max_depth:
-            return
+    def _walk(path: Path) -> None:
         try:
             entries = list(path.iterdir())
         except PermissionError:
             return
-
-        if not entries:
-            return
-
         meta = path / FOLDER_META_FILE
         if meta.is_file():
             try:
                 data = json.loads(meta.read_text(encoding="utf-8"))
-                results.append(f"{path} — {len(data)} file(s) tracked")
+                desc = data.get("folder_description", "")[:80]
+                results.append(f"{path} — {desc!r} ({len(data.get('files', {}))} files)")
             except (json.JSONDecodeError, OSError):
                 results.append(f"{path} — meta unreadable")
+        for e in entries:
+            if e.is_dir() and not e.name.startswith("."):
+                _walk(e)
 
-        for entry in entries:
-            if entry.is_dir() and not entry.name.startswith("."):
-                _walk(entry, depth + 1)
-
-    _walk(root, 0)
+    _walk(root)
     return "\n".join(results) if results else "No .folder_meta.json files found."
 
 
 def move_and_rename_file(filename: str, category_folder: str, clean_name: str) -> str:
-    """Move a file from the source folder into Organized/<category_folder>/<clean_name>.
-
-    The original file extension is always preserved: if clean_name already
-    carries the correct extension it is kept as-is; otherwise the source
-    extension is appended automatically.  After a successful move,
-    .folder_meta.json in the destination folder is refreshed automatically.
-
-    Creates intermediate directories as needed. Skips the move (without error)
-    if the target path already exists.
+    """Move a file from ~/Downloads into Desktop/<category_folder>/<clean_name>.
 
     Args:
-        filename: Bare file name of the source file inside the source folder.
-        category_folder: Sub-folder name under Organized/ (e.g. "Documents").
-        clean_name: Desired file name for the destination, with or without
-                    the original extension.
+        filename:        Bare file name in the source folder.
+        category_folder: Sub-folder under Desktop (e.g. 'Documents').
+        clean_name:      Desired destination filename (extension auto-preserved).
 
     Returns:
-        A human-readable status string describing what happened.
+        Status string.
     """
     src = SOURCE / filename
     if not src.is_file():
@@ -538,52 +603,48 @@ def move_and_rename_file(filename: str, category_folder: str, clean_name: str) -
 
     shutil.move(str(src), str(dest))
     meta_status = refresh_folder_meta(str(dest_dir))
-    return f"Moved '{filename}' → Organized/{category_folder}/{clean_name} | {meta_status}"
+    return f"Moved '{filename}' → {category_folder}/{clean_name} | {meta_status}"
 
 
-def _validate_move(
-    tool: BaseTool, args: dict, tool_context: ToolContext
-) -> dict | None:
-    """Block move_and_rename_file if category_folder or clean_name attempt path traversal."""
+def _validate_move(tool: BaseTool, args: dict, tool_context: ToolContext) -> dict | None:
+    """Block move_and_rename_file if args attempt path traversal."""
     if tool.name != "move_and_rename_file":
         return None
-
-    category_folder: str = args.get("category_folder", "")
-    clean_name: str = args.get("clean_name", "")
-
-    for field, value in (("category_folder", category_folder), ("clean_name", clean_name)):
+    for field in ("category_folder", "clean_name"):
+        value = args.get(field, "")
         if ".." in value:
-            return {"error": f"Blocked: '{field}' contains path traversal ('..'): {value!r}"}
+            return {"error": f"Blocked: '{field}' contains path traversal: {value!r}"}
         if value.startswith("/"):
-            return {"error": f"Blocked: '{field}' must not be an absolute path: {value!r}"}
-
-    resolved = (DEST_ROOT / category_folder / clean_name).resolve()
+            return {"error": f"Blocked: '{field}' must not be absolute: {value!r}"}
+    resolved = (DEST_ROOT / args.get("category_folder", "") / args.get("clean_name", "")).resolve()
     if not str(resolved).startswith(str(DEST_ROOT.resolve())):
-        return {"error": f"Blocked: resolved destination {resolved} escapes Organized root."}
-
+        return {"error": f"Blocked: destination {resolved} escapes Desktop root."}
     return None
 
 
 root_agent = Agent(
     model="gemini-2.5-flash",
     name="smart_organizer",
-    description="Automatically routes new files from ~/Downloads into the best matching folder on your system.",
+    description="Automatically routes new files from ~/Downloads into the best matching folder.",
     instruction=(
         "You are a smart file-routing assistant.\n"
-        f"Watch folder : {SOURCE}\n"
-        f"Search roots : {[str(r) for r in META_SEARCH_ROOTS]}\n\n"
+        f"Watch folder  : {SOURCE}\n"
+        f"Search roots  : {[str(r) for r in META_SEARCH_ROOTS]}\n\n"
         "When a new file arrives in Downloads:\n"
-        "1. Call route_file_to_best_folder(filename) — it inspects the file content "
-        "internally and moves it to the best matching folder automatically.\n"
-        "2. Do NOT call list_files(), peek_text_file(), or inspect_image() before "
-        "route_file_to_best_folder() — the inspection is already done inside it.\n"
-        "3. If route_file_to_best_folder returns a Blocked or error message, then "
-        "fall back to move_and_rename_file() into ~/Downloads/Organized/.\n\n"
-        "When asked to scan or write metadata for any folder tree, use write_folder_meta_tree().\n"
-        "Always preserve file extensions. Never invent file names."
+        "1. Call route_file_to_best_folder(filename) ONCE — it inspects content "
+        "and moves the file automatically using embedding-based retrieval.\n"
+        "2. Do NOT call any other tool before or after — do not retry on success.\n"
+        "3. Only if route_file_to_best_folder returns a Blocked/error message, "
+        "fall back to move_and_rename_file().\n\n"
+        "When asked to rebuild the folder index, call build_folder_index().\n"
+        "When asked to write/refresh folder metadata, call write_folder_meta_tree().\n"
+        "Always preserve file extensions. Never invent filenames."
     ),
-    tools=[peek_text_file, inspect_image,
-           route_file_to_best_folder, move_and_rename_file,
-           refresh_folder_meta, scan_folder_descriptions, write_folder_meta_tree],
+    tools=[
+        peek_text_file, inspect_image,
+        route_file_to_best_folder, move_and_rename_file,
+        refresh_folder_meta, scan_folder_descriptions,
+        write_folder_meta_tree, build_folder_index,
+    ],
     before_tool_callback=_validate_move,
 )
