@@ -168,18 +168,15 @@ def _load_all_folder_descriptions(max_depth: int = 3) -> dict[str, str]:
     return mapping
 
 
-def route_file_to_best_folder(filename: str, file_description: str) -> str:
-    """Pick the best existing folder for a file and move it there.
+def route_file_to_best_folder(filename: str) -> str:
+    """Inspect a file in ~/Downloads, then move it to the best matching folder.
 
-    Loads folder_description from every .folder_meta.json found under
-    META_SEARCH_ROOTS, asks Gemini to choose the single best destination
-    folder, creates a subject sub-folder inside it if appropriate, then
-    moves the file from SOURCE into that destination.
+    Internally peeks at the file content (text/PDF/image/Office) to build a
+    description, then loads all known folder_descriptions from META_SEARCH_ROOTS
+    and asks Gemini to pick the single best destination path.
 
     Args:
-        filename:         Bare file name sitting in SOURCE (~/Downloads).
-        file_description: One-sentence description of what the file contains
-                          (produced by peek_text_file or inspect_image).
+        filename: Bare file name sitting in ~/Downloads.
 
     Returns:
         A status string describing where the file was moved, or an error.
@@ -188,11 +185,74 @@ def route_file_to_best_folder(filename: str, file_description: str) -> str:
     if not src.is_file():
         return f"Source file not found: {filename}"
 
+    ext = src.suffix.lower()
+
+    # ── Step 1: build a content description ──────────────────────────────────
+    file_description = ""
+
+    if ext in _IMAGE_SUFFIXES:
+        try:
+            client = genai.Client()
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[
+                    "In one sentence describe what this image shows and what it is used for.",
+                    types.Part.from_bytes(data=src.read_bytes(), mime_type=_MIME_MAP[ext]),
+                ],
+            )
+            file_description = response.text.strip()
+        except Exception as exc:
+            file_description = f"Image file: {filename}"
+
+    elif ext == ".pdf":
+        try:
+            from pypdf import PdfReader  # type: ignore
+            text = PdfReader(str(src)).pages[0].extract_text() or ""
+            file_description = text[:400]
+        except Exception:
+            file_description = f"PDF file: {filename}"
+
+    elif ext in {".pptx", ".ppt"}:
+        try:
+            from pptx import Presentation  # type: ignore
+            prs = Presentation(str(src))
+            texts = []
+            for i, slide in enumerate(prs.slides):
+                if i >= 3:
+                    break
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text.strip():
+                        texts.append(shape.text.strip())
+            file_description = " | ".join(texts)[:400] or f"PowerPoint file: {filename}"
+        except ImportError:
+            file_description = f"PowerPoint presentation: {filename}"
+        except Exception:
+            file_description = f"PowerPoint file: {filename}"
+
+    elif ext in {".docx", ".doc"}:
+        try:
+            from docx import Document  # type: ignore
+            doc = Document(str(src))
+            file_description = " ".join(p.text for p in doc.paragraphs[:6] if p.text.strip())[:400]
+        except ImportError:
+            file_description = f"Word document: {filename}"
+        except Exception:
+            file_description = f"Word document: {filename}"
+
+    elif ext in _TEXT_SUFFIXES:
+        try:
+            file_description = src.read_text(encoding="utf-8", errors="replace")[:400]
+        except Exception:
+            file_description = f"Text file: {filename}"
+
+    else:
+        file_description = f"File named '{filename}' with extension '{ext}'"
+
+    # ── Step 2: pick best destination via Gemini ──────────────────────────────
     folder_map = _load_all_folder_descriptions()
     if not folder_map:
         return "No folder metadata found — run write_folder_meta_tree first."
 
-    # Build a compact listing for the prompt
     listing = "\n".join(f"  {path}: {desc}" for path, desc in folder_map.items())
 
     client = genai.Client()
@@ -200,7 +260,7 @@ def route_file_to_best_folder(filename: str, file_description: str) -> str:
         model="gemini-2.5-flash",
         contents=(
             f"File: '{filename}'\n"
-            f"Description: {file_description}\n\n"
+            f"Content preview: {file_description}\n\n"
             f"Available folders:\n{listing}\n\n"
             "Choose the single best destination folder path from the list above. "
             "If the file belongs inside a subject sub-folder that does not yet exist "
@@ -213,10 +273,7 @@ def route_file_to_best_folder(filename: str, file_description: str) -> str:
     dest_dir = Path(response.text.strip().strip('"').strip("'"))
 
     # Safety: destination must stay inside one of the search roots
-    allowed = any(
-        str(dest_dir).startswith(str(r)) for r in META_SEARCH_ROOTS
-    )
-    if not allowed:
+    if not any(str(dest_dir.resolve()).startswith(str(r.resolve())) for r in META_SEARCH_ROOTS):
         return f"Blocked: suggested destination '{dest_dir}' is outside allowed roots."
 
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -226,7 +283,7 @@ def route_file_to_best_folder(filename: str, file_description: str) -> str:
 
     shutil.move(str(src), str(dest))
     refresh_folder_meta(str(dest_dir))
-    return f"Moved '{filename}' → {dest}"
+    return f"Moved '{filename}' → {dest}  [content: {file_description[:80]}...]"
 
 
 def _infer_folder_description(folder_name: str, sample_files: list[str]) -> str:
@@ -515,17 +572,16 @@ root_agent = Agent(
         f"Watch folder : {SOURCE}\n"
         f"Search roots : {[str(r) for r in META_SEARCH_ROOTS]}\n\n"
         "When a new file arrives in Downloads:\n"
-        "1. For image files (.jpg, .jpeg, .png, .webp) call inspect_image() to understand the content.\n"
-        "2. For text/code/PDF files call peek_text_file() to read the content.\n"
-        "3. Call route_file_to_best_folder(filename, file_description) with a one-sentence "
-        "description of what the file is. It will scan all known folder descriptions, "
-        "pick the best destination (e.g. semester-5/COA for COA slides), and move the file.\n"
-        "4. If route_file_to_best_folder cannot find a good match, fall back to "
-        "move_and_rename_file() into an appropriate category under ~/Downloads/Organized/.\n\n"
+        "1. Call route_file_to_best_folder(filename) — it inspects the file content "
+        "internally and moves it to the best matching folder automatically.\n"
+        "2. Do NOT call list_files(), peek_text_file(), or inspect_image() before "
+        "route_file_to_best_folder() — the inspection is already done inside it.\n"
+        "3. If route_file_to_best_folder returns a Blocked or error message, then "
+        "fall back to move_and_rename_file() into ~/Downloads/Organized/.\n\n"
         "When asked to scan or write metadata for any folder tree, use write_folder_meta_tree().\n"
         "Always preserve file extensions. Never invent file names."
     ),
-    tools=[list_files, peek_text_file, inspect_image,
+    tools=[peek_text_file, inspect_image,
            route_file_to_best_folder, move_and_rename_file,
            refresh_folder_meta, scan_folder_descriptions, write_folder_meta_tree],
     before_tool_callback=_validate_move,

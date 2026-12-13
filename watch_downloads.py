@@ -44,11 +44,8 @@ async def organise_file(filename: str) -> None:
     session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
 
     prompt = (
-        f"A new file just arrived in Downloads: '{filename}'. "
-        "Peek at its content to understand what it is, then call "
-        "route_file_to_best_folder to move it to the best matching folder "
-        "on the system (e.g. semester-5/COA for COA slides, Desktop/DSA for "
-        "algorithm notes, etc)."
+        f"New file in Downloads: '{filename}'. "
+        f"Call route_file_to_best_folder(filename='{filename}') to inspect and move it."
     )
 
     print(f"\n{'─' * 60}")
