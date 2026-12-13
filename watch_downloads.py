@@ -61,12 +61,14 @@ runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=session_ser
 
 # ── agent runner ──────────────────────────────────────────────────────────────
 
-async def _run_agent(filename: str) -> None:
+async def _run_agent(filename: str) -> bool:
+    """Run one agent session. Returns True if the file was successfully moved."""
     session = await session_service.create_session(app_name=APP_NAME, user_id=USER_ID)
     prompt  = (
         f"New file in Downloads: '{filename}'. "
         f"Call route_file_to_best_folder(filename='{filename}') to inspect and move it."
     )
+    moved = False
 
     async for event in runner.run_async(
         user_id=USER_ID,
@@ -79,18 +81,20 @@ async def _run_agent(filename: str) -> None:
 
         for fr in event.get_function_responses():
             raw = str(fr.response).strip()
-
-            # Parse and surface the destination as a clean INFO line
             m = re.search(r"Moved '(.+?)' → (.+?)(?:\s+\[|$)", raw)
             if m:
+                moved = True
                 log.info("  ✓ moved  : %s", m.group(1))
                 log.info("  ✓ dest   : %s", m.group(2).strip())
             elif "Skipped" in raw:
+                moved = True   # already at destination — not an error
                 log.info("  ⚠ skipped: %s", raw[:120])
-            elif "Blocked" in raw or "error" in raw.lower() or "not found" in raw.lower():
+            elif "Blocked" in raw or "not found" in raw.lower():
                 log.warning("  ✗ %s", raw[:200])
             else:
                 log.debug("  [%s] %s", fr.name, raw[:200])
+
+    return moved
 
 
 async def organise_file(filename: str) -> None:
@@ -100,10 +104,16 @@ async def organise_file(filename: str) -> None:
     delays = [5, 15, 30]
     for attempt, delay in enumerate(delays, start=1):
         try:
-            await _run_agent(filename)
-            return
+            moved = await _run_agent(filename)
+            if moved:
+                return   # success — don't retry even if a later LLM call 503s
+            return       # tool ran but file wasn't moved (already gone etc.) — don't retry
         except _GenaiServerError as exc:
             if "503" in str(exc) and attempt < len(delays):
+                # Only retry if the file is still sitting in Downloads
+                if not (WATCH_DIR / filename).is_file():
+                    log.info("  503 after successful move — not retrying")
+                    return
                 log.warning("503 from API — retry in %ds (%d/%d)", delay, attempt, len(delays))
                 await asyncio.sleep(delay)
             else:
