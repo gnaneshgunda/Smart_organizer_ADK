@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
 from google import genai
@@ -133,6 +134,28 @@ def inspect_image(filename: str) -> str:
     return response.text
 
 
+def _infer_folder_description(folder_name: str, sample_files: list[str]) -> str:
+    """Ask Gemini for a one-line description of what a folder is for."""
+    sample = ", ".join(sample_files[:15]) or "(empty)"
+    client = genai.Client()
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=(
+                f"Folder name: '{folder_name}'\n"
+                f"Sample files: {sample}\n\n"
+                "In one concise sentence (max 20 words), describe what kind of files "
+                "belong in this folder and what it is used for. "
+                "Reply with only the sentence, no quotes."
+            ),
+        )
+        time.sleep(4)  # stay within 15 RPM free-tier limit
+        return response.text.strip()
+    except Exception:
+        time.sleep(4)
+        return ""  # leave blank; will be inferred on next refresh
+
+
 def refresh_folder_meta(folder_path: str) -> str:
     """Update .folder_meta.json inside a destination folder after files are moved in.
 
@@ -169,14 +192,23 @@ def refresh_folder_meta(folder_path: str) -> str:
         if e.is_file() and not e.name.startswith(".") and e.name != FOLDER_META_FILE
     ]
 
-    # Merge: keep existing descriptions, add new entries, drop removed files
-    merged = {
-        name: existing.get(name, {"description": "", "size_kb": round(( folder / name).stat().st_size / 1024, 2)})
+    # Preserve existing folder_description or generate a new one
+    folder_description = existing.get("folder_description") or \
+        _infer_folder_description(folder.name, current_files)
+
+    # Merge: keep existing file entries, add new ones, drop removed files
+    files_meta = existing.get("files", existing)  # back-compat: old format had no nesting
+    if "folder_description" in files_meta:         # old format — files were at top level
+        files_meta = {k: v for k, v in files_meta.items() if k != "folder_description"}
+
+    merged_files = {
+        name: files_meta.get(name, {"description": "", "size_kb": round((folder / name).stat().st_size / 1024, 2)})
         for name in current_files
     }
 
-    meta_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8")
-    return f"Updated {FOLDER_META_FILE} in '{folder.name}' — {len(merged)} file(s) tracked."
+    output = {"folder_description": folder_description, "files": merged_files}
+    meta_path.write_text(json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8")
+    return f"Updated {FOLDER_META_FILE} in '{folder.name}' — {len(merged_files)} file(s) tracked."
 
 
 def write_folder_meta_tree(
@@ -234,20 +266,31 @@ def write_folder_meta_tree(
             except (json.JSONDecodeError, OSError):
                 existing = {}
 
+        # Preserve existing folder_description or generate a new one
+        folder_description = existing.get("folder_description") or \
+            _infer_folder_description(path.name, [f.name for f in files])
+
+        # Back-compat: old format stored files at top level
+        files_meta = existing.get("files", existing)
+        if "folder_description" in files_meta:
+            files_meta = {k: v for k, v in files_meta.items() if k != "folder_description"}
+
         merged = {
-            f.name: existing.get(
+            f.name: files_meta.get(
                 f.name,
                 {"description": "", "size_kb": round(f.stat().st_size / 1024, 2)},
             )
             for f in files
         }
 
+        output = {"folder_description": folder_description, "files": merged}
+
         tag = "[dry-run] would write" if dry_run else "wrote"
-        lines.append(f"{tag} {FOLDER_META_FILE} → {path} ({len(merged)} file(s))")
+        lines.append(f"{tag} {FOLDER_META_FILE} → {path} — {folder_description!r} ({len(merged)} file(s))")
 
         if not dry_run:
             meta_path.write_text(
-                json.dumps(merged, indent=2, ensure_ascii=False), encoding="utf-8"
+                json.dumps(output, indent=2, ensure_ascii=False), encoding="utf-8"
             )
 
         for entry in entries:
